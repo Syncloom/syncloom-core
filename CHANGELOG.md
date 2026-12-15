@@ -5,6 +5,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
+- Hybrid post-quantum sealed boxes for sharing: X25519 + ML-KEM-768 combined with HKDF-SHA256 (format `SLH2`). The ML-KEM key is derived from the master key; the bundle gains an optional `pq_public_key`. Legacy accounts get classic shares until they publish it, and all old shares still open. WASM: `share_key_with` takes the recipient's PQ key, new `vault_pq_upgrade`.
 - C ABI operations `versions` and `hash_file` (BLAKE3 of a local file, the same hash the versions carry), so a client can tell whether a local file equals a version on the server.
 - C ABI operations `upload_version`, `move_to` and `changes`, for the Windows on-demand files engine.
 

@@ -231,7 +231,18 @@ impl Client {
         let me: MeResp = parse(r).await?;
         let bundle = me.vault.ok_or_else(|| Error::Invalid("account has no vault yet".into()))?;
         let vault = Vault::unlock(password, &bundle)?;
-        Ok(Client::from_parts(http, base, token.to_string(), Arc::new(vault), me.user.id))
+        let client = Client::from_parts(http, base, token.to_string(), Arc::new(vault), me.user.id);
+        client.publish_pq_key(&bundle).await;
+        Ok(client)
+    }
+
+    /// Accounts created before post-quantum sharing have no ML-KEM public key on the server.
+    /// Publish it (it is derived from the master key, so any unlocked device can) so others
+    /// start sealing shares to this account with the hybrid box. Best effort: failure is harmless.
+    async fn publish_pq_key(&self, bundle: &vault::VaultBundle) {
+        if let Some(nb) = self.vault.upgraded_bundle(bundle) {
+            let _ = self.send_empty(self.req(Method::POST, "/me/vault/pq").json(&PqKeyReq { pq_public_key: nb.pq_public_key })).await;
+        }
     }
 
     /// Reconnect from an already unlocked vault (e.g. secrets restored from the OS keychain).
@@ -240,7 +251,11 @@ impl Client {
         let base = base_url(base);
         let r = http.get(format!("{base}{API_PREFIX}/me")).bearer_auth(token).send().await.map_err(|e| Error::Http(e.to_string()))?;
         let me: MeResp = parse(r).await?;
-        Ok(Client::from_parts(http, base, token.to_string(), Arc::new(vault), me.user.id))
+        let client = Client::from_parts(http, base, token.to_string(), Arc::new(vault), me.user.id);
+        if let Some(bundle) = &me.vault {
+            client.publish_pq_key(bundle).await;
+        }
+        Ok(client)
     }
 
     fn from_parts(http: reqwest::Client, base: String, token: String, vault: Arc<Vault>, user_id: String) -> Client {
@@ -698,7 +713,7 @@ impl Client {
     pub async fn share(&self, node_id: &str, username: &str, permission: &str) -> Result<ShareDto> {
         let pk: PublicKeyResp = self.send(self.req(Method::GET, &format!("/users/{}/pubkey", username.to_lowercase()))).await?;
         let key = self.node_key(node_id).await?;
-        let req = CreateShareReq { node_id: node_id.into(), grantee: username.into(), permission: permission.into(), sealed_key: vault::share_key_with(&pk.public_key, &key, node_id)? };
+        let req = CreateShareReq { node_id: node_id.into(), grantee: username.into(), permission: permission.into(), sealed_key: vault::share_key_with(&pk.public_key, &pk.pq_public_key, &key, node_id)? };
         self.json(Method::POST, "/shares", &req).await
     }
 

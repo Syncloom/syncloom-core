@@ -55,6 +55,10 @@ pub struct VaultBundle {
     pub public_key: Vec<u8>,
     #[serde(with = "b64")]
     pub wrapped_private_key: Vec<u8>,
+    /// ML-KEM-768 encapsulation key (derived from the master key). Absent on vaults created
+    /// before post-quantum sharing existed; clients add it on the next unlock.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "b64")]
+    pub pq_public_key: Vec<u8>,
 }
 
 pub struct Vault {
@@ -129,6 +133,7 @@ impl Vault {
             wrapped_master_recovery: crypto::seal(&recovery, &master, AAD_RECOVERY)?,
             public_key: public.to_vec(),
             wrapped_private_key: crypto::seal(&master, &secret, AAD_PRIVATE)?,
+            pq_public_key: crypto::pq_public_from_master(&master),
             kdf,
         };
         Ok(CreatedVault {
@@ -188,7 +193,29 @@ impl Vault {
 
     /// Open a key that was shared with us (sealed to our public key).
     pub fn open_shared_key(&self, sealed: &[u8], node_id: &str) -> Result<Key> {
-        crypto::key_from_slice(&crypto::open_sealed(&self.secret, sealed, share_aad(node_id).as_slice())?)
+        let aad = share_aad(node_id);
+        // v2 (hybrid) blobs start with a magic tag; fall back to v1 if that does not open
+        // (a v1 blob can by chance begin with the tag, with probability 2^-32).
+        if let Ok(k) = crypto::open_sealed_hybrid(&self.master, &self.secret, sealed, &aad) {
+            return crypto::key_from_slice(&k);
+        }
+        crypto::key_from_slice(&crypto::open_sealed(&self.secret, sealed, &aad)?)
+    }
+
+    /// The post-quantum public key to publish for this vault.
+    pub fn pq_public_key(&self) -> Vec<u8> {
+        crypto::pq_public_from_master(&self.master)
+    }
+
+    /// Returns the bundle with the post-quantum public key filled in, if it was missing.
+    pub fn upgraded_bundle(&self, bundle: &VaultBundle) -> Option<VaultBundle> {
+        if bundle.pq_public_key.is_empty() {
+            let mut nb = bundle.clone();
+            nb.pq_public_key = self.pq_public_key();
+            Some(nb)
+        } else {
+            None
+        }
     }
 
     pub fn export_secrets(&self) -> (Key, [u8; 32]) {
@@ -203,10 +230,15 @@ pub fn share_aad(node_id: &str) -> Vec<u8> {
     format!("syncloom/share/{node_id}").into_bytes()
 }
 
-/// Seal a node key for another user's public key.
-pub fn share_key_with(recipient_public: &[u8], key: &Key, node_id: &str) -> Result<Vec<u8>> {
+/// Seal a node key for another user. Uses the hybrid X25519 + ML-KEM-768 box when the recipient
+/// has published a post-quantum key (empty `recipient_pq` means a legacy account: X25519 only).
+pub fn share_key_with(recipient_public: &[u8], recipient_pq: &[u8], key: &Key, node_id: &str) -> Result<Vec<u8>> {
     let pk: [u8; 32] = recipient_public.try_into().map_err(|_| Error::Crypto("bad public key".into()))?;
-    crypto::seal_to_public(&pk, key, &share_aad(node_id))
+    if recipient_pq.is_empty() {
+        crypto::seal_to_public(&pk, key, &share_aad(node_id))
+    } else {
+        crypto::seal_to_public_hybrid(&pk, recipient_pq, key, &share_aad(node_id))
+    }
 }
 
 #[cfg(test)]
@@ -235,10 +267,31 @@ mod tests {
         let alice = Vault::create("a", KdfParams::fast_for_tests()).unwrap();
         let bob = Vault::create("b", KdfParams::fast_for_tests()).unwrap();
         let node_key = crypto::random_key();
-        let sealed = share_key_with(&bob.bundle.public_key, &node_key, "node-1").unwrap();
+        let sealed = share_key_with(&bob.bundle.public_key, &bob.bundle.pq_public_key, &node_key, "node-1").unwrap();
+        assert_eq!(&sealed[..4], b"SLH2", "new accounts get the hybrid box");
         assert_eq!(bob.vault.open_shared_key(&sealed, "node-1").unwrap(), node_key);
         assert!(alice.vault.open_shared_key(&sealed, "node-1").is_err());
         assert!(bob.vault.open_shared_key(&sealed, "node-2").is_err());
+    }
+
+    #[test]
+    fn legacy_account_upgrade() {
+        let bob = Vault::create("b", KdfParams::fast_for_tests()).unwrap();
+        let mut legacy = bob.bundle.clone();
+        legacy.pq_public_key.clear();
+        // a legacy account (no published PQ key) still receives v1 shares
+        let node_key = crypto::random_key();
+        let v1 = share_key_with(&legacy.public_key, &legacy.pq_public_key, &node_key, "n").unwrap();
+        assert_ne!(&v1[..4], b"SLH2");
+        assert_eq!(bob.vault.open_shared_key(&v1, "n").unwrap(), node_key);
+        // the upgrade fills in exactly the key derived from the master, and is idempotent
+        let up = bob.vault.upgraded_bundle(&legacy).unwrap();
+        assert_eq!(up.pq_public_key, bob.bundle.pq_public_key);
+        assert!(bob.vault.upgraded_bundle(&up).is_none());
+        // old bundle JSON without the field still parses
+        let mut j = serde_json::to_value(&legacy).unwrap();
+        j.as_object_mut().unwrap().remove("pq_public_key");
+        assert!(serde_json::from_value::<VaultBundle>(j).unwrap().pq_public_key.is_empty());
     }
 
     #[test]

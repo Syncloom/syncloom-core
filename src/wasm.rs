@@ -66,6 +66,15 @@ pub fn vault_change_password(master: &str, secret: &str, bundle_json: &str, new_
     Ok(serde_json::json!({ "bundle": nb, "auth_secret": auth }).to_string())
 }
 
+/// Returns the post-quantum public key (base64) to publish if the bundle lacks one, else an empty string.
+/// Send it to `POST /me/vault/pq`.
+#[wasm_bindgen]
+pub fn vault_pq_upgrade(master: &str, secret: &str, bundle_json: &str) -> Result<String, JsError> {
+    let b: vault::VaultBundle = serde_json::from_str(bundle_json).map_err(js)?;
+    let v = vault::Vault::from_secrets(key(master)?, key(secret)?);
+    Ok(v.upgraded_bundle(&b).map(|nb| b64::encode(&nb.pq_public_key)).unwrap_or_default())
+}
+
 // ---------- node keys, names, metadata ----------
 
 #[wasm_bindgen]
@@ -240,9 +249,11 @@ pub fn decrypt_kv(ns_key: &str, ns_id: &str, kv_key: &str, enc: &str) -> Result<
 // ---------- sharing ----------
 
 #[wasm_bindgen]
-pub fn share_key_with(recipient_public: &str, node_key: &str, node_id: &str) -> Result<String, JsError> {
+/// `recipient_pq` is the recipient's ML-KEM public key (base64), or empty for legacy accounts.
+pub fn share_key_with(recipient_public: &str, recipient_pq: &str, node_key: &str, node_id: &str) -> Result<String, JsError> {
     let pk = b64::decode(recipient_public).map_err(js)?;
-    Ok(b64::encode(&vault::share_key_with(&pk, &key(node_key)?, node_id).map_err(js)?))
+    let pq = if recipient_pq.is_empty() { Vec::new() } else { b64::decode(recipient_pq).map_err(js)? };
+    Ok(b64::encode(&vault::share_key_with(&pk, &pq, &key(node_key)?, node_id).map_err(js)?))
 }
 
 #[wasm_bindgen]

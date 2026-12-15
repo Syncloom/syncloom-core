@@ -114,6 +114,16 @@ pub struct DeviceInfo {
 pub struct PublicKeyResp {
     #[serde(with = "b64")]
     pub public_key: Vec<u8>,
+    /// ML-KEM-768 encapsulation key; empty for accounts that have not upgraded yet.
+    #[serde(default, with = "b64")]
+    pub pq_public_key: Vec<u8>,
+}
+
+/// Body of `POST /me/vault/pq`: adds the post-quantum public key to an existing vault.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PqKeyReq {
+    #[serde(with = "b64")]
+    pub pq_public_key: Vec<u8>,
 }
 
 // ---------- nodes ----------
