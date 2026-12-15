@@ -92,6 +92,9 @@ pub struct UserInfo {
 pub struct MeResp {
     pub user: UserInfo,
     pub vault: Option<VaultBundle>,
+    /// Version of the running server; empty when talking to a server that predates this field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_version: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
