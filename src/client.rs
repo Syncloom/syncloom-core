@@ -170,6 +170,8 @@ pub struct Node {
     pub deleted: bool,
     pub updated_at: i64,
     pub access: String,
+    /// Who shared it, in `shared_with_me`; `None` from older servers.
+    pub owner_name: Option<String>,
 }
 
 impl Node {
@@ -394,7 +396,11 @@ impl Client {
                         Err(e) => return Err(e),
                     },
                     None if dto.owner_id == self.user_id => node::unwrap_node_key(self.vault.master_key(), id, &dto.wrapped_key)?,
-                    None => return Err(Error::NotFound),
+                    None => {
+                        // a top-level folder shared with us since the share list was loaded
+                        self.load_shared_roots(true).await?;
+                        self.shared_root_key(id)?.ok_or(Error::NotFound)?
+                    }
                 });
             }
             let k = key.unwrap();
@@ -421,6 +427,7 @@ impl Client {
             deleted: dto.deleted,
             updated_at: dto.updated_at,
             access: dto.access.clone(),
+            owner_name: dto.owner_name.clone(),
         })
     }
 
@@ -1003,6 +1010,7 @@ impl PublicClient {
             deleted: false,
             updated_at: dto.updated_at,
             access: "ro".into(),
+            owner_name: None,
         };
         Ok(PublicClient { http, base, token: token.into(), password: password.map(String::from), key: node_key, root })
     }
@@ -1037,6 +1045,7 @@ impl PublicClient {
                     deleted: false,
                     updated_at: dto.updated_at,
                     access: "ro".into(),
+                    owner_name: None,
                 };
                 Ok((n, k))
             })

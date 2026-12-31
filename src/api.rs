@@ -156,6 +156,9 @@ pub struct NodeDto {
     pub updated_at: i64,
     /// `rw`, `ro` for shared nodes, `owner` for own nodes.
     pub access: String,
+    /// Who shared it. Only set in the list of shares (`/shared`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

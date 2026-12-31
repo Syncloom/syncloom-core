@@ -32,6 +32,8 @@ pub struct FfiNode {
     pub deleted: bool,
     pub updated_at: i64,
     pub access: String,
+    /// Who shared it, in `shared_with_me`; `None` from older servers.
+    pub owner_name: Option<String>,
 }
 
 impl From<client::Node> for FfiNode {
@@ -51,6 +53,7 @@ impl From<client::Node> for FfiNode {
             deleted: n.deleted,
             updated_at: n.updated_at,
             access: n.access,
+            owner_name: n.owner_name,
         }
     }
 }
