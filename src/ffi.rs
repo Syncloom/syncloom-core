@@ -268,6 +268,9 @@ impl Session {
     pub fn trash(&self, id: String) -> Result<()> {
         rt().block_on(self.client.trash(&id))
     }
+    pub fn delete(&self, id: String) -> Result<()> {
+        rt().block_on(self.client.delete(&id))
+    }
     pub fn restore(&self, id: String) -> Result<FfiNode> {
         Ok(rt().block_on(self.client.restore(&id))?.into())
     }

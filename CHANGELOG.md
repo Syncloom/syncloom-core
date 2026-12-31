@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/). Syncloom is a public preview until 1.0.
 
+## [0.4.2] - 2026-12-31
+
+### Added
+- `Client::delete` (UniFFI `delete`): moves to the trash, or removes for good what is already in it.
+
+### Fixed
+- Listing the trash no longer asks the server about every entry.
+
 ## [0.4.1] - 2026-12-31
 
 ### Changed

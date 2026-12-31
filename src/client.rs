@@ -500,11 +500,27 @@ impl Client {
 
     pub async fn trash_list(&self) -> Result<Vec<Node>> {
         let list: Vec<NodeDto> = self.send(self.req(Method::GET, "/nodes").query(&[("trash", "true")])).await?;
-        // trashed nodes may sit below other nodes, so resolve each key through its chain
+        // the listing already has every wrapped key: only parents outside the trash need a request, once each
+        let trashed: HashMap<&str, &NodeDto> = list.iter().map(|d| (d.id.as_str(), d)).collect();
         let mut out = Vec::new();
-        for dto in list {
+        for dto in &list {
+            // this entry and its trashed ancestors, topmost last
+            let mut chain = vec![dto];
+            while let Some(above) = chain.last().and_then(|d| d.parent_id.as_deref()).and_then(|p| trashed.get(p)) {
+                chain.push(above);
+            }
+            for d in chain.iter().rev() {
+                if self.keys.lock().unwrap().contains_key(&d.id) {
+                    continue;
+                }
+                let key = match &d.parent_id {
+                    Some(p) => node::unwrap_node_key(&self.node_key(p).await?, &d.id, &d.wrapped_key)?,
+                    None => node::unwrap_node_key(self.vault.master_key(), &d.id, &d.wrapped_key)?,
+                };
+                self.remember_key(&d.id, key);
+            }
             let key = self.node_key(&dto.id).await?;
-            out.push(self.decrypt_node(&dto, &key)?);
+            out.push(self.decrypt_node(dto, &key)?);
         }
         Ok(out)
     }
@@ -587,6 +603,36 @@ impl Client {
         };
         let dto: NodeDto = self.json(Method::PATCH, &format!("/nodes/{id}"), &req).await?;
         self.decrypt_node(&dto, &key)
+    }
+
+    /// What "delete" means in a file manager: outside the trash the node moves to the trash, inside it
+    /// (itself or a folder above it is trashed) it is removed for good. Deleting what is already gone is fine.
+    pub async fn delete(&self, id: &str) -> Result<()> {
+        let mut at = match self.node_dto(id).await {
+            Err(Error::NotFound) => return Ok(()),
+            r => r?,
+        };
+        let trashed_itself = at.deleted;
+        let mut in_trash = at.deleted;
+        while !in_trash {
+            let Some(parent) = at.parent_id.clone() else { break };
+            at = match self.node_dto(&parent).await {
+                Err(Error::NotFound) => break, // above a share root
+                r => r?,
+            };
+            in_trash = at.deleted;
+        }
+        if !in_trash {
+            return self.trash(id).await;
+        }
+        if !trashed_itself {
+            self.trash(id).await?; // only trashed entries can be purged
+        }
+        match self.purge(id).await {
+            // only the owner can remove for good; for others it stays in the owner's trash
+            Err(Error::Server { status: 403, .. }) => Ok(()),
+            r => r,
+        }
     }
 
     pub async fn trash(&self, id: &str) -> Result<()> {
