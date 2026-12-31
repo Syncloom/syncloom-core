@@ -1,5 +1,6 @@
 //! Async client for the Syncloom server. All encryption/decryption happens here, so callers
 //! (CLI, sync engine, mobile bindings) only see plaintext names and bytes.
+use futures_util::StreamExt;
 use crate::api::*;
 use crate::b64;
 use crate::chunking::{self, ChunkEncryptor, Manifest};
@@ -221,6 +222,9 @@ pub struct Client {
     keys: Mutex<HashMap<String, Key>>,
     shared_roots: Mutex<Option<HashMap<String, Vec<u8>>>>,
 }
+
+/// How many chunks of one file are on their way to the server at the same time.
+const PARALLEL_UPLOADS: usize = 8;
 
 impl Client {
     /// Fetches the encrypted vault and unlocks it with the password.
@@ -651,13 +655,26 @@ impl Client {
         let hashes: Vec<String> = chunks.iter().map(|c| c.hash.clone()).collect();
         let missing: MissingChunksResp = self.json(Method::POST, "/chunks/missing", &MissingChunksReq { hashes }).await?;
         let missing: std::collections::HashSet<_> = missing.missing.into_iter().collect();
+        // several at a time: one by one, most of the time would go into waiting for each answer
+        let mut queued = std::collections::HashSet::new();
+        let mut puts = Vec::new();
         for c in chunks {
-            // chunks the server already has count as done too
             let len = c.data.len() as u64;
-            if missing.contains(&c.hash) {
-                self.send_empty(self.req(Method::PUT, &format!("/chunks/{}", c.hash)).body(c.data)).await?;
+            // identical chunks are sent once
+            if missing.contains(&c.hash) && queued.insert(c.hash.clone()) {
+                puts.push(async move {
+                    self.send_empty(self.req(Method::PUT, &format!("/chunks/{}", c.hash)).body(c.data)).await?;
+                    Ok::<_, Error>(len)
+                });
+            } else {
+                // chunks the server already has count as done too
+                *sent += len;
+                progress(*sent);
             }
-            *sent += len;
+        }
+        let mut done = futures_util::stream::iter(puts).buffer_unordered(PARALLEL_UPLOADS);
+        while let Some(len) = done.next().await {
+            *sent += len?;
             progress(*sent);
         }
         Ok(())
