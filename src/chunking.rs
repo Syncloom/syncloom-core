@@ -58,7 +58,7 @@ pub fn encrypt_reader<R: Read>(
     for chunk in StreamCDC::new(reader, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
         let chunk = chunk.map_err(|e| Error::Io(e.to_string()))?;
         content.update(&chunk.data);
-        let ct = crypto::seal(key, &chunk.data, &aad)?;
+        let ct = crypto::seal_deterministic(key, &chunk.data, &aad)?;
         let hash = hash_ciphertext(&ct);
         manifest.size += chunk.data.len() as u64;
         manifest.chunks.push(ChunkRef { hash: hash.clone(), len: chunk.data.len() as u32 });
@@ -99,6 +99,22 @@ pub fn content_hash(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypting_again_gives_the_same_chunks() {
+        let key = crate::crypto::random_key();
+        let data = vec![7u8; 100_000];
+        let hashes = |node: &str| {
+            let mut enc = ChunkEncryptor::new(&key, node, &data[..]);
+            let mut out = vec![];
+            while let Some(c) = enc.next_chunk().unwrap() {
+                out.push(c.hash);
+            }
+            out
+        };
+        assert_eq!(hashes("a"), hashes("a"));
+        assert_ne!(hashes("a"), hashes("b"));
+    }
 
     fn pseudo_random(n: usize) -> Vec<u8> {
         let mut x = 0x1234_5678_9abc_def0u64;
@@ -196,7 +212,7 @@ impl<R: Read> ChunkEncryptor<R> {
             Some(Err(e)) => Err(Error::Io(e.to_string())),
             Some(Ok(chunk)) => {
                 self.content.update(&chunk.data);
-                let ct = crypto::seal(&self.key, &chunk.data, &self.aad)?;
+                let ct = crypto::seal_deterministic(&self.key, &chunk.data, &self.aad)?;
                 let hash = hash_ciphertext(&ct);
                 self.manifest.size += chunk.data.len() as u64;
                 self.manifest.chunks.push(ChunkRef { hash: hash.clone(), len: chunk.data.len() as u32 });

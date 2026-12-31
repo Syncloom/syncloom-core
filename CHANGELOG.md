@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/). Syncloom is a public preview until 1.0.
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- `Client::upload_new_file` resumes an interrupted upload instead of creating a second file.
+- Upload and download progress (`upload_version_with`, UniFFI `*_reporting` calls).
+
+### Changed
+- Content chunks are encrypted deterministically per file, so a resumed upload skips chunks the server has. The server can see which chunks of a file are unchanged between versions.
+- Names are unique within a folder: create, rename and move pick `name (2)`; existing duplicates are renamed when the folder is listed.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

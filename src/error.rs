@@ -26,6 +26,13 @@ pub enum Error {
     Db(String),
 }
 
+impl Error {
+    /// The same request may succeed later: connection lost, or the server is temporarily unable.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Error::Http(_) | Error::Server { status: 408 | 429 | 500..=599, .. })
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e.to_string())

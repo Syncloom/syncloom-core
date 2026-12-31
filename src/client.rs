@@ -436,7 +436,45 @@ impl Client {
     // ----- browsing -----
 
     /// `None` lists the root of your own tree.
+    ///
+    /// Two entries of one folder never keep the same name: the server cannot check this (names are encrypted),
+    /// so if it happened anyway (two devices at once, a restore from the trash), the extra ones are renamed
+    /// here, on the server, and every client shows the same names.
     pub async fn list(&self, parent: Option<&str>) -> Result<Vec<Node>> {
+        let mut nodes = self.list_unchecked(parent).await?;
+        // who keeps the name: folders, then files with content, then the oldest
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_by_key(|&i| (if nodes[i].is_folder() { 0 } else if nodes[i].head_version.is_some() { 1 } else { 2 }, nodes[i].updated_at, nodes[i].id.clone()));
+        let mut seen = std::collections::HashSet::new();
+        for i in order {
+            if seen.insert(names::collision_key(&nodes[i].name)) || nodes[i].access == "ro" {
+                continue;
+            }
+            let free = names::unique_name(nodes.iter().map(|n| n.name.as_str()), &nodes[i].name);
+            // if this fails, the next listing tries again
+            if let Ok(renamed) = self.set_name(&nodes[i].id, &free).await {
+                seen.insert(names::collision_key(&renamed.name));
+                nodes[i] = renamed;
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// `name`, or `name (2)` and so on if another entry of `parent` already has it.
+    async fn free_name(&self, parent: Option<&str>, name: &str, own_id: Option<&str>) -> Result<String> {
+        let siblings = self.list_unchecked(parent).await?;
+        let taken: Vec<&str> = siblings.iter().filter(|n| Some(n.id.as_str()) != own_id).map(|n| n.name.as_str()).collect();
+        Ok(names::unique_name(taken.iter().copied(), name))
+    }
+
+    async fn set_name(&self, id: &str, name: &str) -> Result<Node> {
+        let key = self.node_key(id).await?;
+        let req = UpdateNodeReq { enc_name: Some(node::encrypt_name(&key, id, name)?), ..Default::default() };
+        let dto: NodeDto = self.json(Method::PATCH, &format!("/nodes/{id}"), &req).await?;
+        self.decrypt_node(&dto, &key)
+    }
+
+    async fn list_unchecked(&self, parent: Option<&str>) -> Result<Vec<Node>> {
         match parent {
             None => {
                 let list: Vec<NodeDto> = self.send(self.req(Method::GET, "/nodes")).await?;
@@ -483,6 +521,7 @@ impl Client {
 
     async fn create_node(&self, parent: Option<&str>, kind: &str, name: &str, meta: &NodeMeta, id: Option<String>) -> Result<Node> {
         names::validate(name)?;
+        let name = &self.free_name(parent, name, None).await?;
         let id = id.unwrap_or_else(crypto::new_uuid);
         let key = crypto::random_key();
         let parent_key = match parent {
@@ -512,10 +551,10 @@ impl Client {
 
     pub async fn rename(&self, id: &str, new_name: &str) -> Result<Node> {
         names::validate(new_name)?;
-        let key = self.node_key(id).await?;
-        let req = UpdateNodeReq { enc_name: Some(node::encrypt_name(&key, id, new_name)?), ..Default::default() };
-        let dto: NodeDto = self.json(Method::PATCH, &format!("/nodes/{id}"), &req).await?;
-        self.decrypt_node(&dto, &key)
+        let parent = self.node_dto(id).await?.parent_id;
+        // in a folder shared with us only the folder itself is visible, not what lies next to it
+        let free = self.free_name(parent.as_deref(), new_name, Some(id)).await.unwrap_or_else(|_| new_name.into());
+        self.set_name(id, &free).await
     }
 
     pub async fn update_meta(&self, id: &str, meta: &NodeMeta) -> Result<()> {
@@ -532,7 +571,11 @@ impl Client {
             Some(p) => self.node_key(p).await?,
             None => *self.vault.master_key(),
         };
+        let current = self.get(id).await?.name;
+        let free = self.free_name(new_parent, &current, Some(id)).await?;
+        let enc_name = if free != current { Some(node::encrypt_name(&key, id, &free)?) } else { None };
         let req = UpdateNodeReq {
+            enc_name,
             parent_id: new_parent.map(String::from),
             to_root: new_parent.is_none(),
             wrapped_key: Some(node::wrap_node_key(&parent_key, id, &key)?),
@@ -559,6 +602,12 @@ impl Client {
     /// Upload `reader` as a new version based on `base_version` (`None` for a new file).
     /// Returns [`Error::Conflict`] when the head moved; fetch the node and merge.
     pub async fn upload_version<R: Read>(&self, node_id: &str, base_version: Option<&str>, reader: R) -> Result<VersionInfo> {
+        self.upload_version_with(node_id, base_version, reader, &|_| {}).await
+    }
+
+    /// Like [`Self::upload_version`]; `progress` gets the number of bytes handled so far, after each chunk.
+    pub async fn upload_version_with<R: Read>(&self, node_id: &str, base_version: Option<&str>, reader: R, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<VersionInfo> {
+        let mut sent = 0u64;
         let key = self.node_key(node_id).await?;
         let mut enc = ChunkEncryptor::new(&key, node_id, reader);
         let mut batch: Vec<chunking::EncryptedChunk> = Vec::new();
@@ -569,7 +618,7 @@ impl Client {
                 batch.push(c);
             }
             if batch.len() >= 32 || (done && !batch.is_empty()) {
-                self.upload_chunks(std::mem::take(&mut batch)).await?;
+                self.upload_chunks(std::mem::take(&mut batch), &mut sent, progress).await?;
             }
             if done {
                 break;
@@ -598,12 +647,18 @@ impl Client {
         self.upload_version(node_id, base_version, data).await
     }
 
-    async fn upload_chunks(&self, chunks: Vec<chunking::EncryptedChunk>) -> Result<()> {
+    async fn upload_chunks(&self, chunks: Vec<chunking::EncryptedChunk>, sent: &mut u64, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<()> {
         let hashes: Vec<String> = chunks.iter().map(|c| c.hash.clone()).collect();
         let missing: MissingChunksResp = self.json(Method::POST, "/chunks/missing", &MissingChunksReq { hashes }).await?;
         let missing: std::collections::HashSet<_> = missing.missing.into_iter().collect();
-        for c in chunks.into_iter().filter(|c| missing.contains(&c.hash)) {
-            self.send_empty(self.req(Method::PUT, &format!("/chunks/{}", c.hash)).body(c.data)).await?;
+        for c in chunks {
+            // chunks the server already has count as done too
+            let len = c.data.len() as u64;
+            if missing.contains(&c.hash) {
+                self.send_empty(self.req(Method::PUT, &format!("/chunks/{}", c.hash)).body(c.data)).await?;
+            }
+            *sent += len;
+            progress(*sent);
         }
         Ok(())
     }
@@ -660,6 +715,50 @@ impl Client {
         let req = CreateVersionReq { id: crypto::new_uuid(), base_version: head, size: old.size, manifest: old.manifest.clone(), chunks: old.chunks.clone() };
         let v: VersionDto = self.json(Method::POST, &format!("/nodes/{node_id}/versions"), &req).await?;
         Ok(VersionInfo { id: v.id, parent_version: v.parent_version, size: m.size, content_hash: m.content_hash, created_at: v.created_at, device: v.device })
+    }
+
+    /// An entry an interrupted upload left behind: a file of this name that never got any content.
+    pub async fn unfinished_upload(&self, parent: Option<&str>, name: &str) -> Result<Option<Node>> {
+        let wanted = names::collision_key(name);
+        Ok(self.list(parent).await?.into_iter().find(|n| n.is_file() && n.head_version.is_none() && names::collision_key(&n.name) == wanted))
+    }
+
+    /// Create a file and upload its content. A retry after a lost connection or a crash continues with the
+    /// entry (and the chunks) of the earlier attempt instead of adding a second file of the same name.
+    pub async fn upload_new_file<R: Read>(
+        &self,
+        parent: Option<&str>,
+        name: &str,
+        meta: &NodeMeta,
+        open: impl Fn() -> std::io::Result<R>,
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<Node> {
+        let reader = open()?;
+        let (mut id, resumed) = match self.unfinished_upload(parent, name).await? {
+            Some(n) => (n.id, true),
+            None => (self.create_file_node(parent, name, meta).await?.id, false),
+        };
+        let mut result = self.upload_version_with(&id, None, reader, progress).await;
+        if resumed && matches!(result, Err(Error::Conflict)) {
+            // someone else finished that entry in the meantime, so this file needs its own
+            id = self.create_file_node(parent, name, meta).await?.id;
+            result = self.upload_version_with(&id, None, open()?, progress).await;
+        }
+        match result {
+            Ok(_) => {
+                if resumed {
+                    let _ = self.update_meta(&id, meta).await;
+                }
+                self.get(&id).await
+            }
+            Err(e) => {
+                // keep the entry when trying again can succeed, otherwise do not leave an empty file behind
+                if !e.is_transient() {
+                    let _ = self.trash(&id).await;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Convenience: create a file node and upload its first version.

@@ -29,9 +29,26 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
 
 /// Returns `nonce || ciphertext`.
 pub fn seal(key: &Key, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(key.into());
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
+    seal_with(key, nonce, plaintext, aad)
+}
+
+/// Like [`seal`], but the same key, data and `aad` always give the same bytes, so an interrupted upload can
+/// skip the chunks the server already has. The nonce is a keyed hash of the input: it only repeats when the
+/// whole input repeats. The price: the server can see which chunks of one file are unchanged between versions.
+pub fn seal_deterministic(key: &Key, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let mut h = blake3::Hasher::new_keyed(&blake3::derive_key("syncloom chunk nonce v1", key));
+    h.update(&(aad.len() as u64).to_le_bytes());
+    h.update(aad);
+    h.update(plaintext);
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&h.finalize().as_bytes()[..NONCE_LEN]);
+    seal_with(key, nonce, plaintext, aad)
+}
+
+fn seal_with(key: &Key, nonce: [u8; NONCE_LEN], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let cipher = XChaCha20Poly1305::new(key.into());
     let ct = cipher
         .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad })
         .map_err(|_| Error::Crypto("encryption failed".into()))?;

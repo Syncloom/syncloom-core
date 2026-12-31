@@ -897,7 +897,11 @@ impl SyncEngine {
             return Ok(());
         }
         let meta = NodeMeta { mtime_ms: info.mtime_ms, executable: info.exec };
-        let n = self.client.create_file_node(parent_id.as_deref(), &name, &meta).await?;
+        // an interrupted earlier attempt left an entry behind: continue with it
+        let n = match self.client.unfinished_upload(parent_id.as_deref(), &name).await? {
+            Some(n) => n,
+            None => self.client.create_file_node(parent_id.as_deref(), &name, &meta).await?,
+        };
         r.mirror.insert(n.id.clone(), mirror_node(&n));
         self.upload_version(r, &n.id, &rel, None).await
     }

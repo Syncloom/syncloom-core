@@ -277,17 +277,10 @@ impl Session {
 
     /// Create a file under `parent` with the content of the local file at `path`.
     pub fn upload_new_file(&self, parent: Option<String>, name: String, path: String, mtime_ms: i64, executable: bool) -> Result<FfiNode> {
-        rt().block_on(async {
-            let n = self.client.create_file_node(parent.as_deref(), &name, &NodeMeta { mtime_ms, executable }).await?;
-            if let Err(e) = self.client.upload_version(&n.id, None, std::fs::File::open(&path)?).await {
-                let _ = self.client.trash(&n.id).await;
-                return Err(e);
-            }
-            Ok::<_, Error>(self.client.get(&n.id).await?.into())
-        })
+        let meta = NodeMeta { mtime_ms, executable };
+        rt().block_on(async { Ok::<_, Error>(self.client.upload_new_file(parent.as_deref(), &name, &meta, || std::fs::File::open(&path), &|_| {}).await?.into()) })
     }
 
-    /// New version of an existing file from the local file at `path`. `base_version` must be the current head.
     pub fn upload_version(&self, id: String, base_version: Option<String>, path: String, mtime_ms: i64) -> Result<FfiNode> {
         rt().block_on(async {
             self.client.upload_version(&id, base_version.as_deref(), std::fs::File::open(&path)?).await?;
@@ -388,6 +381,65 @@ pub fn run_sync(session: &Session, cfg: SyncConfig, db: StateDb) -> Result<SyncR
 
 /// Implemented by the app. Called from a background thread whenever something changed on the server
 /// (a file, a share, a key/value entry), including changes made by this device.
+/// Told how many bytes of a file have been transferred so far.
+#[uniffi::export(with_foreign)]
+pub trait TransferListener: Send + Sync {
+    fn transferred(&self, bytes: u64);
+}
+
+/// Counts what passes through, for download progress.
+struct Counting<W> {
+    inner: W,
+    count: u64,
+    listener: Arc<dyn TransferListener>,
+}
+
+impl<W: std::io::Write> std::io::Write for Counting<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.count += n as u64;
+        self.listener.transferred(self.count);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[uniffi::export]
+impl Session {
+    /// `upload_new_file` with progress.
+    pub fn upload_new_file_reporting(&self, parent: Option<String>, name: String, path: String, mtime_ms: i64, executable: bool, listener: Arc<dyn TransferListener>) -> Result<FfiNode> {
+        let meta = NodeMeta { mtime_ms, executable };
+        rt().block_on(async {
+            Ok::<_, Error>(self.client.upload_new_file(parent.as_deref(), &name, &meta, || std::fs::File::open(&path), &|b| listener.transferred(b)).await?.into())
+        })
+    }
+
+    /// `upload_version` with progress.
+    pub fn upload_version_reporting(&self, id: String, base_version: Option<String>, path: String, mtime_ms: i64, listener: Arc<dyn TransferListener>) -> Result<FfiNode> {
+        rt().block_on(async {
+            self.client.upload_version_with(&id, base_version.as_deref(), std::fs::File::open(&path)?, &|b| listener.transferred(b)).await?;
+            let _ = self.client.update_meta(&id, &NodeMeta { mtime_ms, executable: false }).await;
+            Ok::<_, Error>(self.client.get(&id).await?.into())
+        })
+    }
+
+    /// Writes the head version of a file to `dest`, with progress.
+    pub fn download_file_reporting(&self, id: String, dest: String, listener: Arc<dyn TransferListener>) -> Result<()> {
+        let dest = std::path::Path::new(&dest);
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut out = Counting { inner: std::fs::File::create(dest)?, count: 0, listener };
+        if let Err(e) = rt().block_on(self.client.download_to(&id, None, &mut out)) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 #[uniffi::export(with_foreign)]
 pub trait ChangeListener: Send + Sync {
     fn changed(&self, cursor: i64);
