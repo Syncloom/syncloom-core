@@ -11,6 +11,12 @@ pub struct NodeMeta {
     pub mtime_ms: i64,
     #[serde(default)]
     pub executable: bool,
+    /// The content is a packed package (see `bundle`), shown and opened as one item.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub package: bool,
+    /// Set for a symbolic link: where it points. The content is the same text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 fn aad(kind: &str, node_id: &str) -> Vec<u8> {

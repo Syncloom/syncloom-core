@@ -1,6 +1,6 @@
 [package]
 name = "syncloom-core"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Sven Walther <sven@syncloom.de>"]
@@ -13,7 +13,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 [features]
 default = ["client"]
 # HTTP client + sync engine + local state DB (native only)
-client = ["grpc", "dep:reqwest", "dep:rusqlite", "dep:walkdir"]
+client = ["grpc", "dep:reqwest", "dep:rusqlite", "dep:walkdir", "dep:zip"]
 grpc = ["dep:tonic", "dep:prost", "dep:tokio"]
 # UniFFI bindings for Swift / Kotlin
 uniffi = ["client", "dep:uniffi"]
@@ -46,6 +46,7 @@ tonic = { version = "0.12", optional = true, default-features = false, features 
 prost = { version = "0.13", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 walkdir = { version = "2", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
 uniffi = { version = "0.28", optional = true, features = ["cli"] }
 wasm-bindgen = { version = "0.2", optional = true }
 getrandom = { version = "0.2", features = ["js"], optional = true }

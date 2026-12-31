@@ -579,7 +579,12 @@ impl Client {
 
     pub async fn update_meta(&self, id: &str, meta: &NodeMeta) -> Result<()> {
         let key = self.node_key(id).await?;
-        let req = UpdateNodeReq { enc_meta: Some(node::encrypt_meta(&key, id, meta)?), ..Default::default() };
+        // what a node is does not change with its content: an app bundle stays one
+        let mut meta = meta.clone();
+        let old = self.get(id).await?.meta;
+        meta.package |= old.package;
+        meta.link = meta.link.or(old.link);
+        let req = UpdateNodeReq { enc_meta: Some(node::encrypt_meta(&key, id, &meta)?), ..Default::default() };
         let _: NodeDto = self.json(Method::PATCH, &format!("/nodes/{id}"), &req).await?;
         Ok(())
     }
@@ -826,7 +831,7 @@ impl Client {
 
     /// Convenience: create a file node and upload its first version.
     pub async fn put_file(&self, parent: Option<&str>, name: &str, data: &[u8]) -> Result<Node> {
-        let n = self.create_file_node(parent, name, &NodeMeta { mtime_ms: 0, executable: false }).await?;
+        let n = self.create_file_node(parent, name, &NodeMeta::default()).await?;
         self.upload_bytes(&n.id, None, data).await?;
         self.get(&n.id).await
     }

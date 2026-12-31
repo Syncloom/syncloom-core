@@ -24,6 +24,10 @@ pub struct FfiNode {
     pub size: i64,
     pub mtime_ms: i64,
     pub executable: bool,
+    /// The content is a packed app bundle.
+    pub package: bool,
+    /// Target of a symbolic link.
+    pub link: Option<String>,
     pub head_version: Option<String>,
     pub deleted: bool,
     pub updated_at: i64,
@@ -41,6 +45,8 @@ impl From<client::Node> for FfiNode {
             size: n.size,
             mtime_ms: n.meta.mtime_ms,
             executable: n.meta.executable,
+            package: n.meta.package,
+            link: n.meta.link,
             head_version: n.head_version,
             deleted: n.deleted,
             updated_at: n.updated_at,
@@ -280,14 +286,15 @@ impl Session {
 
     /// Create a file under `parent` with the content of the local file at `path`.
     pub fn upload_new_file(&self, parent: Option<String>, name: String, path: String, mtime_ms: i64, executable: bool) -> Result<FfiNode> {
-        let meta = NodeMeta { mtime_ms, executable };
+        let meta = NodeMeta { mtime_ms, executable, ..Default::default() };
         rt().block_on(async { Ok::<_, Error>(self.client.upload_new_file(parent.as_deref(), &name, &meta, || std::fs::File::open(&path), &|_| {}).await?.into()) })
     }
 
     pub fn upload_version(&self, id: String, base_version: Option<String>, path: String, mtime_ms: i64) -> Result<FfiNode> {
         rt().block_on(async {
             self.client.upload_version(&id, base_version.as_deref(), std::fs::File::open(&path)?).await?;
-            let _ = self.client.update_meta(&id, &NodeMeta { mtime_ms, executable: false }).await;
+            let executable = self.client.get(&id).await?.meta.executable;
+            let _ = self.client.update_meta(&id, &NodeMeta { mtime_ms, executable, ..Default::default() }).await;
             Ok::<_, Error>(self.client.get(&id).await?.into())
         })
     }
@@ -413,9 +420,32 @@ impl<W: std::io::Write> std::io::Write for Counting<W> {
 impl Session {
     /// `upload_new_file` with progress.
     pub fn upload_new_file_reporting(&self, parent: Option<String>, name: String, path: String, mtime_ms: i64, executable: bool, listener: Arc<dyn TransferListener>) -> Result<FfiNode> {
-        let meta = NodeMeta { mtime_ms, executable };
+        let meta = NodeMeta { mtime_ms, executable, ..Default::default() };
         rt().block_on(async {
             Ok::<_, Error>(self.client.upload_new_file(parent.as_deref(), &name, &meta, || std::fs::File::open(&path), &|b| listener.transferred(b)).await?.into())
+        })
+    }
+
+    /// A new node whose content is the app bundle that `pack_bundle` wrote to `path`.
+    pub fn upload_new_package(&self, parent: Option<String>, name: String, path: String, mtime_ms: i64, listener: Arc<dyn TransferListener>) -> Result<FfiNode> {
+        let meta = NodeMeta { mtime_ms, package: true, ..Default::default() };
+        rt().block_on(async {
+            Ok::<_, Error>(self.client.upload_new_file(parent.as_deref(), &name, &meta, || std::fs::File::open(&path), &|b| listener.transferred(b)).await?.into())
+        })
+    }
+
+    /// A new symbolic link pointing to `target`.
+    pub fn upload_link(&self, parent: Option<String>, name: String, target: String, mtime_ms: i64) -> Result<FfiNode> {
+        let meta = NodeMeta { mtime_ms, link: Some(target.clone()), ..Default::default() };
+        rt().block_on(async { Ok::<_, Error>(self.client.upload_new_file(parent.as_deref(), &name, &meta, || Ok(target.as_bytes()), &|_| {}).await?.into()) })
+    }
+
+    pub fn set_executable(&self, id: String, executable: bool) -> Result<FfiNode> {
+        rt().block_on(async {
+            let mut meta = self.client.get(&id).await?.meta;
+            meta.executable = executable;
+            self.client.update_meta(&id, &meta).await?;
+            Ok::<_, Error>(self.client.get(&id).await?.into())
         })
     }
 
@@ -423,7 +453,8 @@ impl Session {
     pub fn upload_version_reporting(&self, id: String, base_version: Option<String>, path: String, mtime_ms: i64, listener: Arc<dyn TransferListener>) -> Result<FfiNode> {
         rt().block_on(async {
             self.client.upload_version_with(&id, base_version.as_deref(), std::fs::File::open(&path)?, &|b| listener.transferred(b)).await?;
-            let _ = self.client.update_meta(&id, &NodeMeta { mtime_ms, executable: false }).await;
+            let executable = self.client.get(&id).await?.meta.executable;
+            let _ = self.client.update_meta(&id, &NodeMeta { mtime_ms, executable, ..Default::default() }).await;
             Ok::<_, Error>(self.client.get(&id).await?.into())
         })
     }
@@ -503,4 +534,16 @@ impl Session {
         });
         Arc::new(Watch { task: Mutex::new(Some(task)) })
     }
+}
+
+/// Pack the app bundle in the folder `dir` into the file `archive`.
+#[uniffi::export]
+pub fn pack_bundle(dir: String, archive: String, name: String) -> Result<()> {
+    crate::bundle::pack(dir.as_ref(), archive.as_ref(), &name)
+}
+
+/// Turn a packed bundle back into the folder `dest`.
+#[uniffi::export]
+pub fn unpack_bundle(archive: String, dest: String) -> Result<()> {
+    crate::bundle::unpack(archive.as_ref(), dest.as_ref())
 }

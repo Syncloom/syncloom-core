@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/). Syncloom is a public preview until 1.0.
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- Symbolic links (`upload_link`, `NodeMeta.link`) and `set_executable`; a new content keeps the executable permission.
+- `bundle` (UniFFI `pack_bundle`, `unpack_bundle`, `upload_new_package`): packages (documents, developer files) as one file, keeping permissions and links.
+
 ## [0.4.2] - 2026-12-31
 
 ### Added

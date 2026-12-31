@@ -16,6 +16,8 @@ pub use error::{Error, Result};
 pub mod grpc;
 
 #[cfg(feature = "client")]
+pub mod bundle;
+#[cfg(feature = "client")]
 pub mod client;
 
 #[cfg(feature = "client")]

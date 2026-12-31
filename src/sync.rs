@@ -630,7 +630,7 @@ impl SyncEngine {
     async fn upload_version(&self, r: &mut Round, id: &str, rel: &str, base_version: Option<&str>) -> Result<()> {
         let before = fs::metadata(self.abs(rel))?;
         let v = self.client.upload_version(id, base_version, fs::File::open(self.abs(rel))?).await?;
-        let meta = NodeMeta { mtime_ms: mtime_ms(&before), executable: is_exec(&before) };
+        let meta = NodeMeta { mtime_ms: mtime_ms(&before), executable: is_exec(&before), ..Default::default() };
         let _ = self.client.update_meta(id, &meta).await;
         if let Some(m) = r.mirror.get_mut(id) {
             m.head = Some(v.id.clone());
@@ -896,7 +896,7 @@ impl SyncEngine {
             r.report.uploaded.push(rel);
             return Ok(());
         }
-        let meta = NodeMeta { mtime_ms: info.mtime_ms, executable: info.exec };
+        let meta = NodeMeta { mtime_ms: info.mtime_ms, executable: info.exec, ..Default::default() };
         // an interrupted earlier attempt left an entry behind: continue with it
         let n = match self.client.unfinished_upload(parent_id.as_deref(), &name).await? {
             Some(n) => n,
