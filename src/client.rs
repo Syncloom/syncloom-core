@@ -1057,11 +1057,14 @@ impl PublicClient {
     }
 
     pub async fn download(&self, node: &Node, key: &Key) -> Result<Vec<u8>> {
-        let v: VersionDto = parse(self.get(&format!("/versions/{}", node.id)).send().await.map_err(|e| Error::Http(e.to_string()))?).await?;
+        // lets the owner of the link watch the progress
+        let id = crypto::new_uuid();
+        let get = |path: &str| self.get(path).header("x-download-id", &id);
+        let v: VersionDto = parse(get(&format!("/versions/{}", node.id)).send().await.map_err(|e| Error::Http(e.to_string()))?).await?;
         let manifest = chunking::open_manifest(key, &node.id, &v.manifest)?;
         let mut out = Vec::new();
         for c in &manifest.chunks {
-            let r = self.get(&format!("/chunks/{}", c.hash)).send().await.map_err(|e| Error::Http(e.to_string()))?;
+            let r = get(&format!("/chunks/{}", c.hash)).send().await.map_err(|e| Error::Http(e.to_string()))?;
             if !r.status().is_success() {
                 return Err(error_from(r.status(), r).await);
             }

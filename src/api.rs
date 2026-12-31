@@ -323,6 +323,20 @@ pub struct LinkDto {
     pub expires_at: Option<i64>,
     pub max_downloads: Option<i64>,
     pub downloads: i64,
+    /// Downloads running right now or ended a moment ago.
+    #[serde(default)]
+    pub active: Vec<TransferDto>,
+}
+
+/// One download through a public link, as far as the server can tell.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferDto {
+    pub node_id: String,
+    /// Encrypted bytes handed out, of `total`.
+    pub sent: u64,
+    pub total: u64,
+    /// `active`, `done` (everything was sent) or `stopped`.
+    pub state: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
