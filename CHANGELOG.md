@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/). Syncloom is a public preview until 1.0.
 
+## [0.6.2] - 2027-01-01
+
+### Changed
+- Downloads fetch 16 parts of a file at once instead of one at a time, which is many times faster where the server is not close.
+
 ## [0.6.1] - 2027-01-01
 
 ### Added

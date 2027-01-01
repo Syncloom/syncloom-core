@@ -227,6 +227,34 @@ pub struct Client {
 
 /// How many chunks of one file are on their way to the server at the same time.
 const PARALLEL_UPLOADS: usize = 8;
+/// The same for downloads.
+const PARALLEL_DOWNLOADS: usize = 16;
+
+/// Fetch the chunks of a file, several at a time, and hand on their plaintext in file order.
+async fn fetch_chunks(
+    manifest: &Manifest,
+    key: &Key,
+    node_id: &str,
+    request: impl Fn(&str) -> RequestBuilder,
+    mut sink: impl FnMut(Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    // requests are only sent once the stream gets to them
+    let gets: Vec<_> = manifest.chunks.iter().map(|c| fetch_chunk(request(&format!("/chunks/{}", c.hash)))).collect();
+    let mut answers = futures_util::stream::iter(gets).buffered(PARALLEL_DOWNLOADS);
+    for c in &manifest.chunks {
+        let ct = answers.next().await.ok_or_else(|| Error::Http("a part of the file is missing".into()))??;
+        sink(chunking::decrypt_chunk(key, node_id, &ct, &c.hash)?)?;
+    }
+    Ok(())
+}
+
+async fn fetch_chunk(request: RequestBuilder) -> Result<Vec<u8>> {
+    let r = request.send().await.map_err(|e| Error::Http(e.to_string()))?;
+    if !r.status().is_success() {
+        return Err(error_from(r.status(), r).await);
+    }
+    Ok(r.bytes().await.map_err(|e| Error::Http(e.to_string()))?.to_vec())
+}
 
 impl Client {
     /// Fetches the encrypted vault and unlocks it with the password.
@@ -759,16 +787,12 @@ impl Client {
         let v: VersionDto = self.send(self.req(Method::GET, &format!("/versions/{vid}"))).await?;
         let manifest = chunking::open_manifest(&key, node_id, &v.manifest)?;
         let mut content = blake3::Hasher::new();
-        for c in &manifest.chunks {
-            let r = self.req(Method::GET, &format!("/chunks/{}", c.hash)).send().await.map_err(|e| Error::Http(e.to_string()))?;
-            if !r.status().is_success() {
-                return Err(error_from(r.status(), r).await);
-            }
-            let ct = r.bytes().await.map_err(|e| Error::Http(e.to_string()))?;
-            let plain = chunking::decrypt_chunk(&key, node_id, &ct, &c.hash)?;
+        let request = |path: &str| self.req(Method::GET, path);
+        fetch_chunks(&manifest, &key, node_id, request, |plain| {
             content.update(&plain);
-            out.write_all(&plain)?;
-        }
+            Ok(out.write_all(&plain)?)
+        })
+        .await?;
         if content.finalize().to_hex().as_str() != manifest.content_hash {
             return Err(Error::Crypto("content hash mismatch".into()));
         }
@@ -1063,14 +1087,11 @@ impl PublicClient {
         let v: VersionDto = parse(get(&format!("/versions/{}", node.id)).send().await.map_err(|e| Error::Http(e.to_string()))?).await?;
         let manifest = chunking::open_manifest(key, &node.id, &v.manifest)?;
         let mut out = Vec::new();
-        for c in &manifest.chunks {
-            let r = get(&format!("/chunks/{}", c.hash)).send().await.map_err(|e| Error::Http(e.to_string()))?;
-            if !r.status().is_success() {
-                return Err(error_from(r.status(), r).await);
-            }
-            let ct = r.bytes().await.map_err(|e| Error::Http(e.to_string()))?;
-            out.extend(chunking::decrypt_chunk(key, &node.id, &ct, &c.hash)?);
-        }
+        fetch_chunks(&manifest, key, &node.id, get, |plain| {
+            out.extend(plain);
+            Ok(())
+        })
+        .await?;
         if chunking::content_hash(&out) != manifest.content_hash {
             return Err(Error::Crypto("content hash mismatch".into()));
         }
