@@ -16,7 +16,16 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 fn http() -> reqwest::Client {
-    reqwest::Client::builder().user_agent("syncloom-core").build().expect("http client")
+    // without limits a request on a connection that died unnoticed (sleep, network change) waits forever
+    use std::time::Duration;
+    reqwest::Client::builder()
+        .user_agent("syncloom-core")
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(120))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .expect("http client")
 }
 
 fn base_url(s: &str) -> String {
@@ -961,26 +970,32 @@ impl Client {
             endpoint = endpoint.tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots()).map_err(|e| Error::Http(e.to_string()))?;
         }
         let channel = endpoint
+            .connect_timeout(std::time::Duration::from_secs(15))
             .connect()
             .await
             .map_err(|e| Error::Http(format!("grpc connect: {e}")))?;
         let mut client = SyncClient::new(channel);
         let mut req = tonic::Request::new(SubscribeRequest { since });
         req.metadata_mut().insert("authorization", format!("Bearer {}", self.token).parse().map_err(|_| Error::Invalid("token".into()))?);
-        let stream = client.subscribe(req).await.map_err(|s| Error::Http(format!("grpc: {}", s.message())))?.into_inner();
+        let stream = tokio::time::timeout(STREAM_SILENCE, client.subscribe(req)).await.map_err(|_| Error::Http("grpc: no answer".into()))?.map_err(|s| Error::Http(format!("grpc: {}", s.message())))?.into_inner();
         Ok(ChangeStream { inner: stream })
     }
 }
+
+/// The server sends a heartbeat every 20 s. A stream silent for this long is dead, even if the connection still
+/// looks open (after sleep or a change of network), and has to be opened again.
+const STREAM_SILENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct ChangeStream {
     inner: tonic::Streaming<crate::grpc::Change>,
 }
 
 impl ChangeStream {
-    /// Next real change; heartbeats are skipped. `None` when the server closed the stream.
+    /// Next real change; heartbeats are skipped. `None` when the server closed the stream, an error when it went silent.
     pub async fn next_change(&mut self) -> Result<Option<ChangeDto>> {
         loop {
-            match self.inner.message().await {
+            let message = tokio::time::timeout(STREAM_SILENCE, self.inner.message()).await.map_err(|_| Error::Http("grpc: the server went silent".into()))?;
+            match message {
                 Ok(Some(c)) if c.cursor == 0 => continue,
                 Ok(Some(c)) => {
                     return Ok(Some(ChangeDto {

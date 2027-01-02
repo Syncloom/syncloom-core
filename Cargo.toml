@@ -1,6 +1,6 @@
 [package]
 name = "syncloom-core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Sven Walther <sven@syncloom.de>"]
@@ -15,6 +15,8 @@ default = ["client"]
 # HTTP client + sync engine + local state DB (native only)
 client = ["grpc", "dep:reqwest", "dep:rusqlite", "dep:walkdir", "dep:zip"]
 grpc = ["dep:tonic", "dep:prost", "dep:tokio"]
+# react to local changes at once instead of at the next rescan (desktop sync folders)
+watch = ["client", "dep:notify"]
 # UniFFI bindings for Swift / Kotlin
 uniffi = ["client", "dep:uniffi"]
 # wasm-bindgen exports for the web app (build with --no-default-features)
@@ -41,11 +43,12 @@ zeroize = "1"
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "stream"], optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"], optional = true }
 tonic = { version = "0.12", optional = true, default-features = false, features = ["codegen", "prost", "transport", "tls", "tls-roots"] }
 prost = { version = "0.13", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 walkdir = { version = "2", optional = true }
+notify = { version = "8", optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
 uniffi = { version = "0.28", optional = true, features = ["cli"] }
 wasm-bindgen = { version = "0.2", optional = true }

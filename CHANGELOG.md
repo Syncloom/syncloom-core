@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/). Syncloom is a public preview until 1.0.
 
+## [0.8.0] - 2027-01-02
+
+### Added
+- Sync folders are watched (feature `watch`): local changes upload within seconds instead of at the next rescan.
+
+### Fixed
+- Live updates no longer stop for good when the connection dies without notice (after sleep or a network change): a silent change stream is reopened.
+- The sync daemon no longer waits for the server's first heartbeat before it rescans the local folder.
+
 ## [0.7.0] - 2027-01-01
 
 ### Changed

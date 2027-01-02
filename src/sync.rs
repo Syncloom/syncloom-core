@@ -21,6 +21,51 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const TMP_PREFIX: &str = ".syncloom-tmp-";
 const MAX_ROUNDS: usize = 4;
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Signal `touched` when something in the folder is created, written, renamed or removed. Without a watcher (for
+/// example when the system's limit of watches is reached) the periodic rescan still finds everything.
+#[cfg(feature = "watch")]
+fn watch_folder(root: &Path, touched: Arc<tokio::sync::Notify>) -> Option<notify::RecommendedWatcher> {
+    use notify::{Event, EventKind, RecursiveMode, Watcher};
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        let Ok(event) = event else { return };
+        if matches!(event.kind, EventKind::Access(_)) {
+            return; // reading, including our own scan
+        }
+        if event.paths.iter().any(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TMP_PREFIX))) {
+            touched.notify_one();
+        }
+    })
+    .ok()?;
+    watcher.watch(root, RecursiveMode::Recursive).ok()?;
+    Some(watcher)
+}
+
+/// Signal `pushed` for every change the server announces, reopening the stream when it ends.
+fn listen(client: Arc<Client>, mut since: i64, pushed: Arc<tokio::sync::Notify>) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let mut wait = Duration::from_secs(1);
+        loop {
+            if let Ok(mut stream) = client.subscribe(since).await {
+                while let Ok(Some(change)) = stream.next_change().await {
+                    since = change.cursor;
+                    pushed.notify_one();
+                    wait = Duration::from_secs(1);
+                }
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(60));
+        }
+    }))
+}
+
 #[derive(Clone)]
 pub struct SyncConfig {
     /// The local folder to keep in sync.
@@ -332,6 +377,13 @@ impl SyncEngine {
     /// Keep syncing: wakes on server pushes (gRPC), and rescans the local folder every `poll`.
     pub async fn run(&mut self, mut stop: tokio::sync::watch::Receiver<bool>, poll: Duration, mut on_report: impl FnMut(&SyncReport)) -> Result<()> {
         let mut backoff = Duration::from_secs(1);
+        let pushed = Arc::new(tokio::sync::Notify::new());
+        // opening the stream and waiting on it happen in their own task: behind a proxy the server's answer can
+        // take until the first heartbeat, which must not delay the local rescan
+        let mut listener: Option<AbortOnDrop> = None;
+        let touched = Arc::new(tokio::sync::Notify::new());
+        #[cfg(feature = "watch")]
+        let _watcher = watch_folder(&self.cfg.root, touched.clone());
         loop {
             match self.sync_once().await {
                 Ok(r) => {
@@ -350,18 +402,16 @@ impl SyncEngine {
                     continue;
                 }
             }
-            let since = self.db.cursor()?.unwrap_or(0);
-            let mut stream = self.client.subscribe(since).await.ok();
-            let wake = async {
-                match stream.as_mut() {
-                    Some(s) => {
-                        let _ = s.next_change().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
+            if listener.is_none() {
+                listener = Some(listen(self.client.clone(), self.db.cursor()?.unwrap_or(0), pushed.clone()));
+            }
             tokio::select! {
-                _ = wake => {},
+                _ = pushed.notified() => {},
+                _ = touched.notified() => {
+                    // let a copy or a save finish: wait for a quiet second, but not forever
+                    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+                    while tokio::time::Instant::now() < until && tokio::time::timeout(Duration::from_secs(1), touched.notified()).await.is_ok() {}
+                },
                 _ = tokio::time::sleep(poll) => {},
                 _ = stop.changed() => return Ok(()),
             }
